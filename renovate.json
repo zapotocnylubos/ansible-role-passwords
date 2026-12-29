@@ -1,0 +1,85 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended",
+    ":semanticCommits",
+    "helpers:pinGitHubActionDigests"
+  ],
+  "labels": [
+    "dependencies"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Vaultwarden's image",
+      "managerFilePatterns": [
+        "/^defaults/main\\.yml$/"
+      ],
+      "matchStrings": [
+        "passwords_vaultwarden_version: (?<currentValue>[0-9.]+)"
+      ],
+      "depNameTemplate": "vaultwarden/server",
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "The release the README tells people to install",
+      "managerFilePatterns": [
+        "/^README\\.md$/"
+      ],
+      "matchStrings": [
+        "src: git\\+https://github\\.com/zapotocnylubos/ansible-role-passwords\\.git\\n\\s+version: (?<currentValue>v[0-9.]+)"
+      ],
+      "depNameTemplate": "zapotocnylubos/ansible-role-passwords",
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "The roles the stack and the tests use",
+      "managerFilePatterns": [
+        "/^requirements\\.yml$/",
+        "/^README\\.md$/"
+      ],
+      "matchStrings": [
+        "src: git\\+https://github\\.com/(?<depName>zapotocnylubos/ansible-role-(compose-app|docker))\\.git\\n\\s+version: (?<currentValue>v[0-9.]+)"
+      ],
+      "datasourceTemplate": "github-tags"
+    },
+    {
+      "customType": "regex",
+      "description": "The front the tests use",
+      "managerFilePatterns": [
+        "/^molecule/default/verify\\.yml$/"
+      ],
+      "matchStrings": [
+        "verify_\\w+: (?<depName>caddy):(?<currentValue>\\S+)"
+      ],
+      "datasourceTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "description": "Bitwarden's client the tests use",
+      "managerFilePatterns": [
+        "/^molecule/default/client/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "(?<depName>@bitwarden/cli)@(?<currentValue>[0-9.]+)"
+      ],
+      "datasourceTemplate": "npm"
+    }
+  ],
+  "packageRules": [
+    {
+      "description": "The tools only lint and test; batch their updates weekly",
+      "matchManagers": [
+        "pip_requirements",
+        "pip-compile",
+        "github-actions"
+      ],
+      "groupName": "tooling",
+      "schedule": [
+        "before 6am on monday"
+      ]
+    }
+  ]
+}

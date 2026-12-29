@@ -1,0 +1,150 @@
+---
+- name: Check the address
+  ansible.builtin.assert:
+    that:
+      - passwords_url is defined
+      - passwords_url is string
+      - passwords_url is match(_passwords_url_pattern)
+    fail_msg: >-
+      passwords_url is the address people and their apps reach it at, https://<host> in lowercase, with no path and no
+      trailing slash, such as https://passwords.example.com.
+    quiet: true
+
+- name: Check the port
+  ansible.builtin.assert:
+    that:
+      - >-
+        passwords_port | string == ''
+        or (passwords_port | string is match('^[0-9]+\Z') and passwords_port | int in range(1, 65536))
+    fail_msg: passwords_port is a port number, or empty to publish nothing.
+    quiet: true
+
+- name: Check the other settings
+  ansible.builtin.assert:
+    that:
+      - passwords_settings is mapping
+      - passwords_settings.keys() | reject('match', '^[A-Z][A-Z0-9_]*\Z') | list | length == 0
+      - passwords_settings.keys() | map('regex_replace', '_FILE$', '') | intersect(_passwords_own_settings) | length == 0
+      - passwords_settings.values() | reject('string') | reject('number') | reject('boolean') | list | length == 0
+      - passwords_settings.values() | map('string') | select('search', '[\r\n]') | list | length == 0
+    fail_msg: >-
+      passwords_settings maps names of Vaultwarden's settings, in capitals, to a text of one line, number or boolean
+      each, and none of the role's own: {{ _passwords_own_settings | join(', ') }}.
+    quiet: true
+
+# A stack of this name the role did not make is never adopted: its containers, its network, its directory or a command
+# of the same name. The role's own is known by the marker it writes before its first deploy.
+- name: Look for the role's marker
+  ansible.builtin.stat:
+    path: "{{ _passwords_state_dir }}/stack"
+  register: passwords_marker
+
+- name: Look for a stack of this name made otherwise
+  ansible.builtin.shell: |
+    set -eo pipefail
+    docker ps --all --quiet --filter label=com.docker.compose.project={{ _passwords_project }}
+    if docker network inspect {{ _passwords_project }} >/dev/null 2>&1; then echo network {{ _passwords_project }}; fi
+    for path in {{ _passwords_dir }} {{ _passwords_command }}; do
+      if [ -e "$path" ]; then echo "$path"; fi
+    done
+  args:
+    executable: /bin/bash
+  register: passwords_foreign
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: not passwords_marker.stat.exists
+
+- name: Refuse a stack the role did not make
+  ansible.builtin.assert:
+    that:
+      - passwords_marker.stat.exists or passwords_foreign.rc == 0
+      - passwords_marker.stat.exists or passwords_foreign.stdout | length == 0
+    fail_msg: >-
+      {{ ('Docker is needed: ' ~ passwords_foreign.stderr) if passwords_foreign.rc | default(0) != 0 else
+         ('There is already a container, network, directory or command of the name ' ~ _passwords_project
+          ~ ' that this role did not make: ' ~ passwords_foreign.stdout_lines | default([]) | join(', ')
+          ~ '. Remove it, or deploy this role on another host.') }}
+    quiet: true
+
+- name: Create the role's state directory
+  ansible.builtin.file:
+    path: "{{ _passwords_state_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Mark the stack as the role's
+  ansible.builtin.copy:
+    content: "The passwords stack in {{ _passwords_dir }} is deployed by the passwords role.\n"
+    dest: "{{ _passwords_state_dir }}/stack"
+    owner: root
+    group: root
+    mode: "0644"
+
+# The data belongs to the service's user from the start, also on a fresh host, where Docker would make it root's.
+- name: Create the stack's directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.owner }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - path: "{{ _passwords_dir }}"
+      owner: 0
+      mode: "0750"
+    - path: "{{ _passwords_dir }}/data"
+      owner: "{{ _passwords_uid }}"
+      mode: "0700"
+  loop_control:
+    label: "{{ item.path }}"
+
+# Before the stack: the dump taken ahead of a change is made with it.
+- name: Install the command that manages the accounts and copies the data
+  ansible.builtin.template:
+    src: passwords.py.j2
+    dest: "{{ _passwords_command }}"
+    owner: root
+    group: root
+    mode: "0750"
+
+# One that stops at every start, as a wrong setting makes it, gives no copy, and must not keep its own repair away.
+- name: Read whether the service that runs can be copied
+  ansible.builtin.command: >-
+    docker inspect --format {% raw %}'{{ .State.Status }} {{ .State.Health.Status }} {{ .RestartCount }}'{% endraw %}
+    {{ _passwords_project }}-vaultwarden-1
+  register: passwords_running
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Say that no copy is taken
+  ansible.builtin.debug:
+    msg: The service keeps stopping at its start, so no copy is taken before this change. Earlier ones are kept.
+  when: _passwords_broken
+
+# Resolved here: values handed to another role are evaluated there, where role_path would be its.
+- name: Render what the stack is deployed with
+  ansible.builtin.set_fact:
+    passwords_stack:
+      name: "{{ _passwords_project }}"
+      compose: "{{ role_path }}/templates/compose.yml.j2"
+      dir: "{{ _passwords_dir }}"
+      secrets:
+        # Read by Vaultwarden, and by the image's healthcheck as a shell would.
+        settings: |
+          DOMAIN={{ passwords_url }}
+          SIGNUPS_ALLOWED=false
+          {% for name, value in (_passwords_default_settings | combine(passwords_settings)).items() %}
+          {{ name }}={{ (value | string | lower if value is boolean else value | string) | quote }}
+          {% endfor %}
+  no_log: true
+
+- name: Deploy the stack
+  ansible.builtin.include_role:
+    name: zapotocnylubos.compose_app
+    tasks_from: deploy
+  vars:
+    compose_app_stack: "{{ passwords_stack | combine({} if _passwords_broken else {'dump': _passwords_command ~ ' backup'}) }}"

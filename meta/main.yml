@@ -1,0 +1,23 @@
+---
+galaxy_info:
+  namespace: zapotocnylubos
+  role_name: passwords
+  author: Luboš Zápotočný
+  description: A password manager of your own for the Bitwarden apps, closed to strangers, with Vaultwarden.
+  license: MIT
+  min_ansible_version: "2.17"
+  platforms:
+    - name: Debian
+      versions:
+        - bookworm
+        - trixie
+    - name: Ubuntu
+      versions:
+        - noble
+  galaxy_tags:
+    - passwords
+    - vaultwarden
+    - bitwarden
+    - security
+    - docker
+dependencies: []

@@ -1,0 +1,20 @@
+---
+all:
+  vars:
+    molecule_network: passwords-test
+    molecule_subnet: 10.89.113.0/24
+  children:
+    hosts_under_test:
+      vars:
+        # On the group, not on all: the implicit localhost that delegated tasks run on must stay local.
+        ansible_connection: community.docker.docker
+        ansible_host: "{{ container_name }}"
+      hosts:
+        passwords:
+          container_name: passwords-test-host
+          container_ip: 10.89.113.10
+          passwords_url: https://passwords.example.com
+          passwords_settings:
+            # One a shell and Vaultwarden must both take.
+            HIBP_API_KEY: 'it''s a $secret "key" #1'
+            ORG_EVENTS_ENABLED: true

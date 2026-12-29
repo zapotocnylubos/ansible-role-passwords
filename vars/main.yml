@@ -1,0 +1,38 @@
+---
+_passwords_project: passwords
+_passwords_dir: /srv/passwords
+# The marker that the stack is the role's own.
+_passwords_state_dir: /var/lib/passwords-role
+_passwords_command: /usr/local/sbin/passwords
+# The image has no user of its own.
+_passwords_uid: 65534
+
+_passwords_url_pattern: '^https://[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:[0-9]{1,5})?\Z'
+
+# Not to be set in passwords_settings: where things are, as a copy takes them from there, and what would open it,
+# sign-ups and the admin page.
+_passwords_own_settings:
+  - DOMAIN
+  - SIGNUPS_ALLOWED
+  - SIGNUPS_DOMAINS_WHITELIST
+  - ADMIN_TOKEN
+  - DISABLE_ADMIN_TOKEN
+  - DATA_FOLDER
+  - DATABASE_URL
+  - RSA_KEY_FILENAME
+  - ATTACHMENTS_FOLDER
+  - SENDS_FOLDER
+  - TEMPLATES_FOLDER
+  - ENV_FILE
+  - ROCKET_ADDRESS
+  - ROCKET_PORT
+  - ROCKET_TLS
+
+_passwords_default_settings:
+  # Otherwise anyone with an account could let a stranger make one, by inviting them to an organization of their own.
+  INVITATIONS_ALLOWED: false
+
+# What docker inspect says of a service that cannot start: not healthy, and restarted or stopped.
+_passwords_broken: >-
+  {{ passwords_running.stdout | default('') | length > 0 and passwords_running.stdout.split()[1] != 'healthy'
+     and (passwords_running.stdout.split()[0] != 'running' or passwords_running.stdout.split()[2] != '0') }}

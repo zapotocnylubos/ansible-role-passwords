@@ -1,0 +1,25 @@
+---
+argument_specs:
+  main:
+    short_description: A password manager of your own for the Bitwarden apps, closed to strangers.
+    description:
+      - Vaultwarden as a Compose stack, for the Bitwarden apps and browser extensions. There is no sign-up and no
+        admin page; a command on the host invites people, manages their accounts and copies the data.
+    options:
+      passwords_url:
+        type: str
+        required: true
+        description: The address people and their apps reach it at, https://<host> with no path.
+      passwords_port:
+        type: raw
+        default: 8222
+        description: The port on the host's loopback where it answers; empty publishes nothing.
+      passwords_settings:
+        type: dict
+        default: {}
+        no_log: true
+        description: Any other setting of Vaultwarden's, by the name its documentation gives.
+      passwords_vaultwarden_version:
+        type: str
+        default: 1.38.0
+        description: Vaultwarden's exact version.

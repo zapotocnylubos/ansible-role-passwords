@@ -1,0 +1,369 @@
+---
+- name: Verify
+  hosts: passwords
+  become: true
+  gather_facts: false
+  vars:
+    verify_role: "{{ lookup('ansible.builtin.env', 'MOLECULE_PROJECT_DIRECTORY') }}"
+    verify_caddy: caddy:2.11.9-alpine
+    verify_person: docker exec owner node /person.js
+    verify_container: docker inspect --format '{{ '{{' }}.Id{{ '}}' }} {{ '{{' }}.State.StartedAt{{ '}}' }}' passwords-vaultwarden-1
+    # From inside: docker top misses processes where Docker runs in a container.
+    verify_count: >-
+      docker exec passwords-vaultwarden-1 sh -c
+      'cat /proc/[0-9]*/cmdline 2>/dev/null | tr "\\0" "\\n" | grep -cx "/vaultwarde[n]"'
+    # Bitwarden's own client, signed in and unlocked as the owner.
+    verify_bw: docker exec --env BW_SESSION="$(cat /root/session)" owner bw --nointeraction
+  tasks:
+    - name: Copy what the test client is made of
+      ansible.builtin.copy:
+        src: client/
+        dest: /root/client/
+        mode: "0644"
+
+    # The people reach it as they do: by its name, through a front that ends TLS.
+    - name: Start a front, and two people's machines
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker build --quiet --tag client /root/client
+        printf '%s\n' 'passwords.example.com {' 'tls internal' 'reverse_proxy passwords-vaultwarden-1:80 {' \
+          'header_up X-Real-IP {remote_host}' '}' '}' > /root/Caddyfile
+        docker run --detach --name front --network passwords --network-alias passwords.example.com \
+          --volume /root/Caddyfile:/etc/caddy/Caddyfile:ro --volume /root/front:/data {{ verify_caddy }}
+        root=/root/front/caddy/pki/authorities/local/root.crt
+        for _ in $(seq 30); do test -e "$root" && break; sleep 1; done
+        chmod -R a+rX /root/front
+        for name in owner stranger; do
+          docker run --detach --name "$name" --network passwords --volume "$root:/root.crt:ro" \
+            --env URL=https://passwords.example.com --env PASSWORD=a-long-master-password client
+        done
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Nobody signs up uninvited, and there is no admin page
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker exec stranger node /person.js sign-up owner@example.com | jq .status
+        docker exec stranger node -e 'fetch(process.env.URL + "/admin").then((answer) => console.log(answer.status))'
+      args:
+        executable: /bin/bash
+      register: verify_closed
+      changed_when: false
+      failed_when: verify_closed.stdout_lines != ['400', '404']
+
+    # As the README says: invited on the host, then the account made with that address.
+    - name: Invite two people, who make their accounts
+      ansible.builtin.shell: |
+        set -eo pipefail
+        passwords invite Owner@example.com
+        passwords invite owner@example.com
+        passwords invite colleague@example.com
+        {{ verify_person }} sign-up owner@example.com | jq .status
+        {{ verify_person }} sign-up colleague@example.com | jq .status
+        passwords invite owner@example.com 2>&1 || true
+      args:
+        executable: /bin/bash
+      register: verify_invited
+      changed_when: true
+      failed_when: verify_invited.rc != 0 or verify_invited.stdout_lines != expected
+      vars:
+        may: can now make their account, with this address, at https://passwords.example.com/#/signup
+        expected:
+          - owner@example.com {{ may }}
+          - owner@example.com {{ may }}
+          - colleague@example.com {{ may }}
+          - "200"
+          - "200"
+          - owner@example.com already has an account.
+
+    # The main use, with Bitwarden's own client.
+    - name: Sign in, keep a password, and read it back
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker exec owner bw config server https://passwords.example.com > /dev/null
+        docker exec owner bw login owner@example.com --passwordenv PASSWORD --raw > /root/session
+        item='{"type": 1, "name": "shop", "login": {"username": "jane", "password": "kept-in-the-vault"}}'
+        id=$({{ verify_bw }} create item "$(printf %s "$item" | base64 --wrap 0)" | jq --raw-output .id)
+        docker exec owner sh -c 'echo attached-to-it > /tmp/file.txt'
+        {{ verify_bw }} create attachment --file /tmp/file.txt --itemid "$id" > /dev/null
+        echo "$id" > /root/item
+        {{ verify_bw }} sync --force > /dev/null
+        {{ verify_bw }} get password shop
+      args:
+        executable: /bin/bash
+      register: verify_kept
+      changed_when: true
+      failed_when: verify_kept.rc != 0 or verify_kept.stdout != 'kept-in-the-vault'
+
+    - name: The server never saw it
+      ansible.builtin.shell: |
+        ! grep --recursive --quiet --text --fixed-strings -e kept-in-the-vault -e attached-to-it -e a-long-master-password /srv/passwords/data
+      changed_when: false
+
+    # What a customer is sent: a link that opens once, without an account.
+    - name: Send a password to someone without an account, once
+      ansible.builtin.shell: |
+        set -eo pipefail
+        link=$({{ verify_bw }} send --name access --maxAccessCount 1 sent-to-a-customer | jq --raw-output .accessUrl)
+        echo "${link%%/#*}"
+        docker exec stranger bw config server https://passwords.example.com > /dev/null
+        docker exec stranger bw --nointeraction send receive "$link"
+        echo
+        docker exec stranger bw --nointeraction send receive "$link" > /dev/null 2>&1 || echo gone
+      args:
+        executable: /bin/bash
+      register: verify_sent
+      changed_when: true
+      failed_when: >-
+        verify_sent.rc != 0 or verify_sent.stdout_lines | select | list
+        != ['https://passwords.example.com', 'sent-to-a-customer', 'gone']
+
+    # As the README says: a copy, the loss of everything, and the way back.
+    - name: Take a copy, lose the data, and put it back
+      ansible.builtin.shell: |
+        set -eo pipefail
+        passwords backup > /root/passwords.tar
+        tar --list --file /root/passwords.tar | grep -v /
+        ls /srv/passwords/data | grep -c '^db_' || true
+        rm -rf /srv/passwords/data/*
+        docker restart passwords-vaultwarden-1 > /dev/null
+        cd /srv/passwords
+        docker compose stop
+        rm -rf data/*
+        tar --extract --directory data --file /root/passwords.tar
+        docker compose up --detach --wait
+        {{ verify_bw }} sync --force > /dev/null
+        {{ verify_bw }} get password shop
+        echo
+        {{ verify_bw }} get attachment file.txt --itemid "$(cat /root/item)" --raw
+      args:
+        executable: /bin/bash
+      register: verify_restored
+      changed_when: true
+      failed_when: >-
+        verify_restored.rc != 0 or verify_restored.stdout_lines
+        != ['db.sqlite3', 'rsa_key.pem', '0', 'kept-in-the-vault', 'attached-to-it']
+
+    - name: Copy the README, whose restore check is tried
+      ansible.builtin.copy:
+        src: "{{ verify_role }}/README.md"
+        dest: /root/README.md
+        mode: "0644"
+
+    - name: Check the copy as the backup's verifier would
+      ansible.builtin.shell: |
+        set -eu
+        mkdir -p /root/restore/dump && cp /root/passwords.tar /root/restore/dump/
+        awk '/^#!\/bin\/sh/ {on=1} /^```/ {on=0} on' /root/README.md > /root/check
+        RESTORE_DIR=/root/restore sh /root/check
+      changed_when: true
+
+    - name: Someone who lost their second step, someone who leaves
+      ansible.builtin.shell: |
+        set -eo pipefail
+        answer() { {{ verify_person }} "$1" colleague@example.com | jq --compact-output '[.status, .twoStep]'; }
+        state() { passwords list | awk '$1 == "colleague@example.com" {print $2, $3}'; }
+        answer set-up-2fa
+        answer sign-in
+        state
+        passwords reset-2fa colleague@example.com
+        answer sign-in
+        token=$(docker exec --env SHOW_TOKEN=yes owner node /person.js sign-in colleague@example.com | jq --raw-output .token)
+        session() {
+          docker exec --env TOKEN="$token" owner node -e \
+            'fetch(process.env.URL + "/api/sync", { headers: { Authorization: `Bearer ${process.env.TOKEN}` } })
+              .then((answer) => console.log(answer.status))'
+        }
+        session
+        passwords disable colleague@example.com
+        session
+        answer sign-in
+        state
+        passwords enable colleague@example.com
+        answer sign-in
+        echo no | passwords delete colleague@example.com 2>&1 > /dev/null || true
+        state
+        echo colleague@example.com | passwords delete colleague@example.com > /dev/null
+        answer sign-in
+        state
+        passwords disable nobody@example.com 2>&1 || true
+      args:
+        executable: /bin/bash
+      register: verify_accounts
+      changed_when: true
+
+    - name: Each command did what it says
+      ansible.builtin.assert:
+        that:
+          - verify_accounts.stdout_lines == expected
+        fail_msg: "{{ verify_accounts.stdout_lines | to_json }} {{ verify_accounts.stderr }}"
+        quiet: true
+      vars:
+        expected:
+          - "[200,false]"
+          - "[400,true]"
+          - active yes
+          - >-
+            colleague@example.com signs in with the password alone, until they set two-step login up again. An
+            organization that requires it has suspended them: its owner restores them there.
+          - "[200,false]"
+          - "200"
+          - colleague@example.com is signed out and cannot sign in.
+          - "401"
+          - "[400,false]"
+          - disabled no
+          - colleague@example.com can sign in again.
+          - "[200,false]"
+          - Nothing was deleted.
+          - active no
+          - "[400,false]"
+          - nobody@example.com has no account.
+
+    # As when the terminal it runs in goes away.
+    - name: Kill the command midway
+      ansible.builtin.shell: |
+        set -eo pipefail
+        passwords list > /dev/null 2>&1 &
+        for _ in $(seq 100); do
+          running=$({{ verify_count }})
+          [ "$running" -lt 2 ] || break
+          sleep 0.05
+        done
+        kill -9 $!
+        echo "$running"
+        sleep 3
+      args:
+        executable: /bin/bash
+      register: verify_killed
+      changed_when: true
+      failed_when: verify_killed.stdout != '2'
+
+    - name: Read the port, the processes and what a look at the container shows
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker port passwords-vaultwarden-1
+        {{ verify_count }}
+        stat -c %u "/proc/$(docker inspect --format '{{ '{{' }}.State.Pid{{ '}}' }}' passwords-vaultwarden-1)"
+        docker inspect passwords-vaultwarden-1 | grep -c 'secret "key"\|secret \\"key' || true
+        stat -c %a /srv/passwords/data /usr/local/sbin/passwords
+      args:
+        executable: /bin/bash
+      register: verify_inside
+      changed_when: false
+
+    - name: On the loopback only, one process without root, no secret in sight
+      ansible.builtin.assert:
+        that:
+          - verify_inside.stdout_lines == ['80/tcp -> 127.0.0.1:8222', '1', '65534', '0', '700', '750']
+        fail_msg: "{{ verify_inside.stdout_lines }}"
+        quiet: true
+
+    - name: Read the container before the refusals
+      ansible.builtin.command: "{{ verify_container }}"
+      register: verify_before
+      changed_when: false
+
+    - name: A refused input
+      ansible.builtin.include_tasks: refused.yml
+      loop:
+        - {why: an address with a path, says: passwords_url, vars: {passwords_url: "https://passwords.example.com/x"}}
+        - {why: a bad port, says: passwords_port, vars: {passwords_port: "99999"}}
+        - {why: open sign-ups, says: none of the role's own, vars: {passwords_settings: {SIGNUPS_ALLOWED: true}}}
+        - {why: an admin page, says: none of the role's own, vars: {passwords_settings: {ADMIN_TOKEN_FILE: /x}}}
+        - {why: an empty setting, says: "number or boolean", vars: {passwords_settings: {SMTP_HOST: null}}}
+        - {why: a setting that adds a line, says: one line, vars: {passwords_settings: {SMTP_HOST: "x\nADMIN_TOKEN=x"}}}
+      loop_control:
+        loop_var: verify_refusal
+        label: "{{ verify_refusal.why }}"
+
+    # As on a host where something else made a stack of this name: without the role's marker, the stack is not its.
+    - name: Hide the marker
+      ansible.builtin.command: mv /var/lib/passwords-role/stack /var/lib/passwords-role/stack.hidden
+      changed_when: true
+
+    - name: A stack the role did not make
+      ansible.builtin.include_tasks: refused.yml
+      vars:
+        verify_refusal:
+          why: another's stack
+          says: that this role did not make
+          vars: {}
+
+    - name: Bring the marker back
+      ansible.builtin.command: mv /var/lib/passwords-role/stack.hidden /var/lib/passwords-role/stack
+      changed_when: true
+
+    - name: Read the container after the refusals
+      ansible.builtin.command: "{{ verify_container }}"
+      register: verify_after
+      changed_when: false
+
+    - name: Nothing changed
+      ansible.builtin.assert:
+        that:
+          - verify_after.stdout == verify_before.stdout
+        quiet: true
+
+    # It stops at every start; correcting the setting must be enough.
+    - name: Apply a setting Vaultwarden does not take, then correct it
+      block:
+        - name: Apply SMTP_HOST without SMTP_FROM
+          ansible.builtin.include_role:
+            name: "{{ verify_role }}"
+          vars:
+            passwords_settings: {SMTP_HOST: mail.example.com}
+
+        - name: Not noticed
+          ansible.builtin.fail:
+            msg: The role reported success with a service that does not start.
+          register: verify_not_noticed
+      rescue:
+        - name: The role says what is wrong
+          ansible.builtin.assert:
+            that:
+              - verify_not_noticed is not defined
+              - "'SMTP_FROM' in ansible_failed_result.msg"
+            fail_msg: "{{ ansible_failed_result.msg | default('') }}"
+            quiet: true
+
+    - name: Publish no port, for a front on its network
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        passwords_port: ""
+
+    - name: Look through the front, at the port, and at the copy taken before the change
+      ansible.builtin.shell: |
+        set -eo pipefail
+        docker port passwords-vaultwarden-1 | wc -l
+        {{ verify_bw }} sync --force > /dev/null
+        {{ verify_bw }} get password shop
+        echo
+        zstdcat "$(ls -t /var/backups/compose-app/passwords/*.zst | head -n 1)" | tar --list | head -n 1
+      args:
+        executable: /bin/bash
+      register: verify_no_port
+      changed_when: false
+      failed_when: verify_no_port.stdout_lines != ['0', 'kept-in-the-vault', 'db.sqlite3']
+
+    # The health checks run every 10 seconds: past three of them.
+    - name: Wait past three health checks
+      ansible.builtin.pause:
+        seconds: 35
+
+    - name: Read the service's state
+      ansible.builtin.command: docker inspect passwords-vaultwarden-1
+      register: verify_inspect
+      changed_when: false
+
+    - name: Healthy, never restarted on its own, never killed for its memory
+      vars:
+        state: "{{ (verify_inspect.stdout | from_json)[0] }}"
+      ansible.builtin.assert:
+        that:
+          - state.State.Health.Status == 'healthy'
+          - state.RestartCount == 0
+          - not state.State.OOMKilled
+        fail_msg: "{{ state.State | to_json }}"
+        quiet: true

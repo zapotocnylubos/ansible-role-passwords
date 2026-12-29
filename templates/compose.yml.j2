@@ -1,0 +1,50 @@
+# {{ ansible_managed }}
+name: {{ _passwords_project }}
+
+services:
+  # Keeps the vaults, encrypted by the apps before they arrive, and serves the web vault.
+  vaultwarden:
+    image: vaultwarden/server:{{ passwords_vaultwarden_version }}
+    restart: unless-stopped
+    user: "{{ _passwords_uid }}:{{ _passwords_uid }}"
+    environment:
+      ENV_FILE: /run/secrets/settings
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    secrets:
+      - settings
+    volumes:
+      - ./data:/data
+    tmpfs:
+      - /tmp
+{% if passwords_port | string | length > 0 %}
+    ports:
+      - 127.0.0.1:{{ passwords_port }}:80
+{% endif %}
+    healthcheck:
+      test:
+        - CMD
+        - /healthcheck.sh
+      interval: 10s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    logging:
+      options:
+        max-size: 10m
+        max-file: "3"
+
+secrets:
+  settings:
+    file: /etc/compose-app/{{ _passwords_project }}/settings
+
+networks:
+  default:
+    name: {{ _passwords_project }}

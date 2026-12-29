@@ -1,0 +1,13 @@
+---
+# Required: passwords_url, the address people and their apps reach it at, https://<host> with no path, such as
+# https://passwords.example.com. Passkeys and security keys are bound to it: after a change they no longer sign in.
+
+# The port on the host's loopback where it answers, for a front on this host; empty publishes nothing, for a front that
+# reaches it over the passwords network.
+passwords_port: 8222
+
+# Any other setting of Vaultwarden's, as its documentation names them, such as SMTP_HOST to send mail. They may hold
+# secrets: they reach it as a file, never in the container's configuration.
+passwords_settings: {}
+
+passwords_vaultwarden_version: 1.38.0

@@ -1,0 +1,24 @@
+---
+# One run of the role with verify_refusal.vars set: it must fail, and its message must say verify_refusal.says.
+- name: Run with {{ verify_refusal.why }}
+  block:
+    - name: Apply the role
+      ansible.builtin.include_role:
+        name: "{{ verify_role }}"
+      vars:
+        passwords_url: "{{ verify_refusal.vars.passwords_url | default('https://passwords.example.com') }}"
+        passwords_port: "{{ verify_refusal.vars.passwords_port | default(8222) }}"
+        passwords_settings: "{{ verify_refusal.vars.passwords_settings | default({}) }}"
+
+    - name: Not refused
+      ansible.builtin.fail:
+        msg: "The role took {{ verify_refusal.why }}; it should have refused it."
+      register: verify_not_refused
+  rescue:
+    - name: Refused, saying why
+      ansible.builtin.assert:
+        that:
+          - verify_not_refused is not defined
+          - verify_refusal.says in (ansible_failed_result.msg | default(''))
+        fail_msg: "Refused with: {{ ansible_failed_result.msg | default('') }}"
+        quiet: true
